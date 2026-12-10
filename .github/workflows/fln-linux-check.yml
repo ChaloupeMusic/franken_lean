@@ -1,0 +1,86 @@
+name: fln-linux-check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out FrankenLean (fork branch under test)
+        uses: actions/checkout@v4
+        with:
+          path: franken_lean
+
+      - name: Fetch pinned asupersync sibling
+        working-directory: franken_lean
+        run: bash scripts/ci/checkout_asupersync.sh
+
+      - name: Build fln-cli (release, locked)
+        working-directory: franken_lean
+        run: cargo build --release --locked -p fln-cli --bins
+
+      - name: Install Lean toolchains (4.33.1 and 4.32.0)
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install leanprover/lean4:v4.33.1 leanprover/lean4:v4.32.0
+
+      - name: Build prelude fixtures with stock Lean 4.32.0
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/cc/src" "$RUNNER_TEMP/cc/build"
+          cat > "$RUNNER_TEMP/cc/src/Chal.lean" <<'LEAN'
+          prelude
+          theorem keep (P : Prop) (h : P) : P := h
+          LEAN
+          cat > "$RUNNER_TEMP/cc/src/Sol.lean" <<'LEAN'
+          prelude
+          theorem solution (P : Prop) (h : P) : P := h
+          LEAN
+          cat > "$RUNNER_TEMP/cc/src/BadAx.lean" <<'LEAN'
+          prelude
+          inductive Falsey : Prop
+          axiom myAx : Falsey
+          theorem solution (P : Prop) (h : P) : P := Falsey.rec (motive := fun _ => P) myAx
+          LEAN
+          cat > "$RUNNER_TEMP/cc/src/BadStmt.lean" <<'LEAN'
+          prelude
+          inductive Unit2 : Prop | unit
+          theorem solution (P : Prop) (h : P) : Unit2 := Unit2.unit
+          LEAN
+          LEAN32="$HOME/.elan/toolchains/leanprover--lean4---v4.32.0/bin/lean"
+          for m in Chal Sol BadAx BadStmt; do
+            "$LEAN32" --root="$RUNNER_TEMP/cc/src" -o "$RUNNER_TEMP/cc/build/$m.olean" "$RUNNER_TEMP/cc/src/$m.lean"
+          done
+
+      - name: Smoke checks on Linux (4.33.1 stdlib + compare-challenge fixtures)
+        run: |
+          set -e
+          FLN="$GITHUB_WORKSPACE/franken_lean/target/release/fln"
+          LIB33="$HOME/.elan/toolchains/leanprover--lean4---v4.33.1/lib/lean"
+          LIB32="$HOME/.elan/toolchains/leanprover--lean4---v4.32.0/lib/lean"
+          B="$RUNNER_TEMP/cc/build"
+          "$FLN" check-module --json --jobs 4 Init.Prelude "$LIB33" | tee "$RUNNER_TEMP/check433.json"
+          grep -q '"outcome":"complete"' "$RUNNER_TEMP/check433.json"
+          set +e
+          "$FLN" compare-challenge --json --challenge-module Chal --solution-module Sol --theorem keep "$LIB32" "$B" > "$RUNNER_TEMP/cc_sol.json"; echo "Sol exit:$?"
+          "$FLN" compare-challenge --json --challenge-module Chal --solution-module BadAx --theorem keep "$LIB32" "$B" > "$RUNNER_TEMP/cc_badax.json"; echo "BadAx exit:$?"
+          "$FLN" compare-challenge --json --challenge-module Chal --solution-module BadStmt --theorem keep "$LIB32" "$B" > "$RUNNER_TEMP/cc_badstmt.json"; echo "BadStmt exit:$?"
+          set -e
+          grep -q '"outcome":"verified"' "$RUNNER_TEMP/cc_sol.json"
+          grep -q '"outcome":"forbidden-axioms"' "$RUNNER_TEMP/cc_badax.json"
+          grep -q '"outcome":"statement-mismatch"' "$RUNNER_TEMP/cc_badstmt.json"
+          cat "$RUNNER_TEMP/cc_sol.json" "$RUNNER_TEMP/cc_badax.json" "$RUNNER_TEMP/cc_badstmt.json"
+
+      - name: Upload check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fln-linux-check-logs
+          path: |
+            ${{ runner.temp }}/check433.json
+            ${{ runner.temp }}/cc_sol.json
+            ${{ runner.temp }}/cc_badax.json
+            ${{ runner.temp }}/cc_badstmt.json
